@@ -57297,6 +57297,15 @@ async function saveFile(token, path, data, sha, message) {
         body: JSON.stringify(body)
     });
 }
+// Manual scan enqueues to Vivarium; a laptop launchd job (camping-queue) drains it so
+// reserveca scans work (they'd 403 from GitHub Actions). Replaces triggerScanWorkflow.
+async function enqueueScan(token, areaIds) {
+    const path = `${CAMPING_PATH}/scan-queue.json`;
+    const { data, sha } = await fetchFile(token, path);
+    const existing = data && Array.isArray(data.queued) ? data.queued : [];
+    const merged = Array.from(new Set([...existing, ...areaIds]));
+    await saveFile(token, path, { queued: merged }, sha, `Queue manual scan: ${areaIds.join(',')}`);
+}
 async function triggerScanWorkflow(token, areaId) {
     const response = await fetch(`https://api.github.com/repos/${REPO_OWNER}/${WORKFLOW_REPO}/actions/workflows/camping-manual.yml/dispatches`, {
         method: 'POST',
@@ -57362,6 +57371,7 @@ async function setWorkflowEnabled(token, workflow, enabled) {
 const SCAN_COOLDOWN_MS = 15 * 60 * 1000;
 const MANUAL_SCAN_KEY = 'manual-batch'; // localStorage key for the shared manual-scan cooldown
 const MAX_BATCH = 10; // most sites scannable in one manual run
+const STALE_SCAN_DAYS = 3; // no scan in this many days => pipeline likely broken; flag it red
 function getScanTime(areaKey) {
     const stored = localStorage.getItem(`camping-scan-${areaKey}`);
     return stored ? parseInt(stored, 10) : null;
@@ -57520,15 +57530,36 @@ function CampingApp({ token }) {
     const [loading, setLoading] = (0,react__WEBPACK_IMPORTED_MODULE_0__.useState)(true);
     const [savingAreaId, setSavingAreaId] = (0,react__WEBPACK_IMPORTED_MODULE_0__.useState)(null);
     const [selected, setSelected] = (0,react__WEBPACK_IMPORTED_MODULE_0__.useState)(new Set());
-    const [, setTick] = (0,react__WEBPACK_IMPORTED_MODULE_0__.useState)(0); // bump to re-render so the cooldown label/countdown stays current
+    const [queueActive, setQueueActive] = (0,react__WEBPACK_IMPORTED_MODULE_0__.useState)(false); // a manual scan is queued and not yet drained
+    const [, setTick] = (0,react__WEBPACK_IMPORTED_MODULE_0__.useState)(0); // bump to re-render so the "Queued Xm ago" label advances
     (0,react__WEBPACK_IMPORTED_MODULE_0__.useEffect)(() => {
         loadData();
     }, []);
-    // Tick every 30s so "Scanned Xm ago" advances and the button re-enables when cooldown expires
+    // Tick every 30s so the "Queued Xm ago" label advances
     (0,react__WEBPACK_IMPORTED_MODULE_0__.useEffect)(() => {
         const id = setInterval(() => setTick(t => t + 1), 30000);
         return () => clearInterval(id);
     }, []);
+    // While a scan is queued, poll scan-queue.json and reset the button once it flushes.
+    // Fallback: also reset after the cooldown window, so an offline laptop can't lock it forever.
+    (0,react__WEBPACK_IMPORTED_MODULE_0__.useEffect)(() => {
+        if (!queueActive)
+            return;
+        const check = async () => {
+            const t = getScanTime(MANUAL_SCAN_KEY);
+            if (t && Date.now() - t > SCAN_COOLDOWN_MS) {
+                setQueueActive(false);
+                return;
+            }
+            const { data } = await fetchFile(token, `${CAMPING_PATH}/scan-queue.json`);
+            const queued = data && Array.isArray(data.queued) ? data.queued : [];
+            if (queued.length === 0)
+                setQueueActive(false);
+        };
+        check();
+        const id = setInterval(check, 20000);
+        return () => clearInterval(id);
+    }, [queueActive, token]);
     const loadData = async () => {
         setLoading(true);
         try {
@@ -57581,13 +57612,14 @@ function CampingApp({ token }) {
         if (selected.size === 0)
             return;
         try {
-            await triggerScanWorkflow(token, Array.from(selected).join(','));
+            await enqueueScan(token, Array.from(selected));
             setScanTime(MANUAL_SCAN_KEY, Date.now());
             setSelected(new Set());
-            setTick(t => t + 1); // reflect the new cooldown immediately
+            setQueueActive(true);
+            setTick(t => t + 1);
         }
         catch (e) {
-            console.error('Error triggering batch scan:', e);
+            console.error('Error queueing batch scan:', e);
         }
     };
     const saveFavorites = async (newFavorites, areaId) => {
@@ -57710,19 +57742,14 @@ function CampingApp({ token }) {
         return react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", { id: "loading-screen" }, "Loading...");
     }
     // Calculate last scan from most recent area scan
-    const lastScanDate = recAreas.length > 0
-        ? (() => {
-            const scannedAreas = recAreas.filter(a => a.lastScanned);
-            if (scannedAreas.length === 0)
-                return 'Never';
-            const mostRecent = scannedAreas.reduce((latest, area) => {
-                const areaTime = new Date(area.lastScanned).getTime();
-                const latestTime = new Date(latest.lastScanned).getTime();
-                return areaTime > latestTime ? area : latest;
-            });
-            return new Date(mostRecent.lastScanned).toLocaleString();
-        })()
-        : 'Never';
+    // Freshest scan across all areas — one number that reflects whether the pipeline is alive.
+    const mostRecentScanMs = recAreas.reduce((max, a) => {
+        const t = a.lastScanned ? new Date(a.lastScanned).getTime() : 0;
+        return t > max ? t : max;
+    }, 0);
+    const lastScanDate = mostRecentScanMs > 0 ? new Date(mostRecentScanMs).toLocaleString() : 'Never';
+    const scanIsStale = mostRecentScanMs === 0
+        || (Date.now() - mostRecentScanMs) > STALE_SCAN_DAYS * 86400000;
     const favoriteCount = favorites.favorites.length;
     const totalAreas = recAreas.length;
     const scannedAreas = recAreas.filter(a => a.lastScanned).length;
@@ -57732,13 +57759,11 @@ function CampingApp({ token }) {
     const scrollToTop = () => {
         window.scrollTo({ top: 0, behavior: 'smooth' });
     };
-    // Shared manual-scan cooldown (one clock for all sites, not per-card)
-    const lastManualScan = getScanTime(MANUAL_SCAN_KEY);
-    const cooldownActive = lastManualScan != null && (Date.now() - lastManualScan) < SCAN_COOLDOWN_MS;
+    // Button locks while a manual scan is queued; resets when the queue drains (see poll effect)
     const minutesSinceScan = getMinutesSinceScan(MANUAL_SCAN_KEY);
-    const batchDisabled = cooldownActive || selected.size === 0;
-    const batchLabel = cooldownActive
-        ? `Scanned ${minutesSinceScan}m ago`
+    const batchDisabled = queueActive || selected.size === 0;
+    const batchLabel = queueActive
+        ? `Queued ${minutesSinceScan}m ago`
         : selected.size === 0
             ? 'Select to scan'
             : `Scan ${selected.size} site${selected.size === 1 ? '' : 's'}`;
@@ -57755,9 +57780,10 @@ function CampingApp({ token }) {
                         scannedAreas,
                         " scanned"),
                     react__WEBPACK_IMPORTED_MODULE_0___default().createElement("span", null, "\u2022"),
-                    react__WEBPACK_IMPORTED_MODULE_0___default().createElement("span", null,
+                    react__WEBPACK_IMPORTED_MODULE_0___default().createElement("span", { className: scanIsStale ? 'last-scan-stale' : '' },
                         "Last scan: ",
-                        lastScanDate))),
+                        lastScanDate,
+                        scanIsStale ? ` ⚠️ (no scan in ${STALE_SCAN_DAYS}+ days)` : ''))),
             react__WEBPACK_IMPORTED_MODULE_0___default().createElement(_mui_material__WEBPACK_IMPORTED_MODULE_4__["default"], { title: "Jump to bottom", arrow: true },
                 react__WEBPACK_IMPORTED_MODULE_0___default().createElement("button", { onClick: scrollToBottom, className: "jump-to-bottom-button", "aria-label": "Jump to bottom" }, "\u2193"))),
         react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", { className: "scan-controls" },
@@ -57814,7 +57840,7 @@ function CampingApp({ token }) {
             ? 'No favorites yet. Star some recreation areas from the All Areas tab!'
             : totalAreas === 0
                 ? 'No recreation areas loaded. This may be a data loading issue.'
-                : 'No areas match your search.')) : (displayAreas.map(area => (react__WEBPACK_IMPORTED_MODULE_0___default().createElement(RecAreaCard, { key: area.id, areaId: area.id, area: area, isFavorite: favorites.favorites.includes(area.id), isDisabled: favorites.disabled.includes(area.id), isAutoDisabled: (favorites.autoDisabled || []).includes(area.id), favoriteCount: favoriteCount, isSaving: savingAreaId === area.id, onToggleFavorite: () => toggleFavorite(area.id), onToggleDisabled: () => toggleDisabled(area.id), isSelected: selected.has(area.id), onToggleSelect: () => toggleSelect(area.id), selectDisabled: cooldownActive || (selected.size >= MAX_BATCH && !selected.has(area.id)) }))))),
+                : 'No areas match your search.')) : (displayAreas.map(area => (react__WEBPACK_IMPORTED_MODULE_0___default().createElement(RecAreaCard, { key: area.id, areaId: area.id, area: area, isFavorite: favorites.favorites.includes(area.id), isDisabled: favorites.disabled.includes(area.id), isAutoDisabled: (favorites.autoDisabled || []).includes(area.id), favoriteCount: favoriteCount, isSaving: savingAreaId === area.id, onToggleFavorite: () => toggleFavorite(area.id), onToggleDisabled: () => toggleDisabled(area.id), isSelected: selected.has(area.id), onToggleSelect: () => toggleSelect(area.id), selectDisabled: queueActive || (selected.size >= MAX_BATCH && !selected.has(area.id)) }))))),
         react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", { className: "scroll-to-top-container" },
             react__WEBPACK_IMPORTED_MODULE_0___default().createElement(_mui_material__WEBPACK_IMPORTED_MODULE_4__["default"], { title: "Jump to top", arrow: true },
                 react__WEBPACK_IMPORTED_MODULE_0___default().createElement("button", { onClick: scrollToTop, className: "jump-to-top-button", "aria-label": "Jump to top" }, "\u2191")))));

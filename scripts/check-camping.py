@@ -24,6 +24,7 @@ REC_AREAS_FILE = CAMPING_PATH / 'rec-areas.json'
 FAVORITES_FILE = CAMPING_PATH / 'favorites.json'
 AVAILABILITY_FILE = CAMPING_PATH / 'availability.json'
 SCAN_STATE_FILE = CAMPING_PATH / 'scan-state.json'
+SCAN_QUEUE_FILE = CAMPING_PATH / 'scan-queue.json'
 
 DISCORD_WEBHOOK_URL = os.environ.get('DISCORD_CAMPING_WEBHOOK')
 PACIFIC_TZ = ZoneInfo('America/Los_Angeles')
@@ -77,6 +78,7 @@ def parse_args():
     mode.add_argument('--sites', help='Comma-separated list of rec area IDs to scan')
     mode.add_argument('--rotation', action='store_true', help='Run rotation scan (ignores favorites)')
     mode.add_argument('--favorites', action='store_true', help='Scan only favorites')
+    mode.add_argument('--queue', action='store_true', help='Drain scan-queue.json (UI-enqueued manual scans)')
     parser.add_argument('--rotation-size', type=int, default=10, help='Number of areas to scan in rotation mode (default: 10)')
     parser.add_argument('--provider', choices=['RecreationDotGov', 'ReserveCalifornia'],
                         help='Only scan areas from this provider (default: all). Used to split '
@@ -134,7 +136,7 @@ class TimeoutException(Exception):
 def timeout_handler(signum, frame):
     raise TimeoutException("Query timeout")
 
-def scan_campground_with_camply(campground_id, campground_name, start_date, end_date, provider_name, verbose=False, timeout_seconds=10):
+def scan_campground_with_camply(campground_id, campground_name, start_date, end_date, provider_name, verbose=False, timeout_seconds=30):
     """
     Scan a single campground using camply Python API (RecreationDotGov only).
     Returns dict with success status and availability data.
@@ -192,7 +194,7 @@ def scan_campground_with_camply(campground_id, campground_name, start_date, end_
     except TimeoutException:
         return {
             'success': False,
-            'error': 'Query timeout (10s)',
+            'error': f'Query timeout ({timeout_seconds}s)',
             'is_validation_error': False
         }
     except Exception as e:
@@ -208,7 +210,10 @@ def scan_campground_with_camply(campground_id, campground_name, start_date, end_
             'is_validation_error': is_validation_error
         }
 
-def scan_rec_area_with_camply(rec_area_id, rec_area_name, start_date, end_date, provider_name, verbose=False, timeout_seconds=10):
+# ReserveCalifornia's whole-area query pulls every campground's grid at once (~1MB,
+# ~20s for a busy park). A short timeout silently truncates it to zero results — which
+# looks exactly like "no availability" — so this path needs a generous cap.
+def scan_rec_area_with_camply(rec_area_id, rec_area_name, start_date, end_date, provider_name, verbose=False, timeout_seconds=60):
     """
     Scan entire rec area at once (for providers like ReserveCalifornia that don't support per-campground).
     Returns dict with success status and campground-level data.
@@ -272,7 +277,7 @@ def scan_rec_area_with_camply(rec_area_id, rec_area_name, start_date, end_date, 
     except TimeoutException:
         return {
             'success': False,
-            'error': 'Query timeout (10s)',
+            'error': f'Query timeout ({timeout_seconds}s)',
             'is_validation_error': False
         }
     except Exception as e:
@@ -831,8 +836,12 @@ def main():
         areas_to_scan = select_favorites_areas(rec_areas, favorites_data, args.provider)
     elif args.rotation:
         areas_to_scan = select_rotation_areas(rec_areas, favorites_data, scan_state, args.rotation_size, args.provider)
+    elif args.queue:
+        queued_set = set(load_json(SCAN_QUEUE_FILE, {}).get('queued', []))
+        areas_to_scan = [area for area in rec_areas if area['id'] in queued_set]
+        log(f"Queue mode: draining {len(areas_to_scan)} queued area(s)")
     else:
-        log("No scan mode specified. Use --sites, --rotation, or --favorites")
+        log("No scan mode specified. Use --sites, --rotation, --favorites, or --queue")
         return 1
     
     if not areas_to_scan:
@@ -930,6 +939,11 @@ def main():
         save_json(REC_AREAS_FILE, rec_areas_metadata)
         save_json(SCAN_STATE_FILE, scan_state)
         save_json(FAVORITES_FILE, favorites_data)
+        # Remove the drained IDs from the queue (re-read so entries enqueued mid-run survive)
+        if args.queue:
+            q = load_json(SCAN_QUEUE_FILE, {'queued': []})
+            q['queued'] = [i for i in q.get('queued', []) if i not in queued_set]
+            save_json(SCAN_QUEUE_FILE, q)
         log("Saved state files")
     
     log(f"\n=== SCAN SUMMARY ===")

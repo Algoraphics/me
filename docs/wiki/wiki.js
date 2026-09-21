@@ -3,6 +3,8 @@ const REPO_NAME = 'Vivarium';
 const CONTENT_PATH = 'content';
 const IMAGES_PATH = 'images';
 const TOKEN_EXPIRY_DAYS = 3;
+const DRAFT_STORAGE_KEY = 'pageDrafts_v2';
+const DRAFT_EXPIRY_MS = 10 * 24 * 60 * 60 * 1000;
 
 function getStoredToken() {
     const stored = localStorage.getItem('githubAuth');
@@ -30,9 +32,9 @@ function clearStoredToken() {
 let githubToken = null;
 let wikiData = null;
 let currentPage = null;
-let originalMarkdown = '';
-let isEditMode = false;
-let isNewPage = false;
+let editingSession = null;
+let navigationSequence = 0;
+let pageReady = false;
 let isMoveMode = false;
 let pageToMove = null;
 let searchIndex = {};
@@ -40,7 +42,6 @@ let searchDebounceTimer = null;
 let isFullyIndexed = false;
 let currentBlobUrls = [];
 let autoSaveTimer = null;
-let editStartSha = null;
 
 // GitHub's contents API returns/expects base64. atob/btoa operate on
 // one-char-per-byte strings, so they mangle multi-byte UTF-8 (em-dashes,
@@ -140,32 +141,26 @@ function mergeCachedIntoFresh(freshData) {
 }
 
 async function syncCurrentPageWithRemote() {
-    if (!currentPage || !wikiData || !githubToken) return null;
+    if (!pageReady || !currentPage || !wikiData || !githubToken) return;
+    const pageId = currentPage;
+    const sequence = navigationSequence;
+    const session = editingSession;
+    if (session?.saving) return;
 
     try {
-        const filePath = `${CONTENT_PATH}/${currentPage}.md`;
-        const fileData = await githubAPI(`/repos/${REPO_OWNER}/${REPO_NAME}/contents/${filePath}`);
-        const page = wikiData.pagesById[currentPage];
-        if (!page) return null;
-
-        if (page.loaded && page.contentSha && page.contentSha !== fileData.sha) {
-            if (isEditMode) {
-                showStatus('⚠️ This page was updated remotely while editing. Save will overwrite!', 'error');
-                document.getElementById('save-button').style.background = '#cc6600';
-            } else {
-                page.loaded = false;
-                await fetchPageContent(currentPage);
-                
-                await renderPageContent();
-            }
-            
-            return fileData.sha;
+        const remotePage = await readRemotePage(pageId);
+        if (sequence !== navigationSequence || session !== editingSession || session?.saving) return;
+        const page = wikiData.pagesById[pageId];
+        if (page.contentSha === remotePage.contentSha) return;
+        Object.assign(page, remotePage);
+        localStorage.setItem('wikiDataCache_v2', JSON.stringify(wikiData));
+        updateSearchIndex();
+        if (session?.kind === 'existing') {
+            showStatus('⚠️ This page changed remotely. Your draft is preserved; saving may require a refresh.', 'error');
         }
-        
-        return page.contentSha;
+        await renderPageContent();
     } catch (error) {
         console.log('Remote sync check failed:', error);
-        return null;
     }
 }
 
@@ -214,20 +209,26 @@ async function loadWikiFromGitHub() {
     return { pages, pagesById, tree: tree_root, currentCommitSha: latestCommit.sha };
 }
 
+async function readRemotePage(pageId) {
+    const fileData = await githubAPI(`/repos/${REPO_OWNER}/${REPO_NAME}/contents/${CONTENT_PATH}/${pageId}.md`);
+    const markdown = decodeBase64Utf8(fileData.content);
+    return {
+        markdown,
+        title: markdown.match(/^#\s+(.+)$/m)?.[1] || pageId.split('/').pop(),
+        loaded: true,
+        contentSha: fileData.sha
+    };
+}
+
 async function fetchPageContent(pageId) {
     const page = wikiData.pagesById[pageId];
     if (!page || page.loaded) return page;
     
     try {
-        const filePath = `${CONTENT_PATH}/${pageId}.md`;
-        const fileData = await githubAPI(`/repos/${REPO_OWNER}/${REPO_NAME}/contents/${filePath}`);
-        const markdown = decodeBase64Utf8(fileData.content);
-        const title = markdown.match(/^#\s+(.+)$/m)?.[1] || pageId.split('/').pop();
-        
-        page.markdown = markdown;
-        page.title = title;
-        page.loaded = true;
-        page.contentSha = fileData.sha;
+        const remotePage = await readRemotePage(pageId);
+        // Navigation may have loaded a newer version while indexing was waiting.
+        if (page.loaded) return page;
+        Object.assign(page, remotePage);
         
         localStorage.setItem('wikiDataCache_v2', JSON.stringify(wikiData));
         return page;
@@ -390,34 +391,50 @@ function renderSidebar() {
     });
 }
 
+function readDrafts() {
+    const drafts = JSON.parse(localStorage.getItem(DRAFT_STORAGE_KEY) || '{}');
+    let expired = false;
+    for (const [pageId, draft] of Object.entries(drafts)) {
+        if (!Number.isFinite(draft?.timestamp) || Date.now() - draft.timestamp >= DRAFT_EXPIRY_MS) {
+            delete drafts[pageId];
+            expired = true;
+        }
+    }
+    if (expired) localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(drafts));
+    return drafts;
+}
+
 function saveDraft() {
-    if (!isEditMode || !currentPage) return;
-    const editorContent = document.getElementById('markdown-editor').value;
-    
-    if (editorContent === originalMarkdown) {
-        clearDraft(currentPage);
+    const session = editingSession;
+    if (!session || session.kind !== 'existing' || session.saving) return;
+    session.content = document.getElementById('markdown-editor').value;
+
+    if (session.content === session.originalContent) {
+        clearDraft(session.pageId);
         return;
     }
     
-    const drafts = JSON.parse(localStorage.getItem('pageDrafts') || '{}');
+    const drafts = readDrafts();
     
-    drafts[currentPage] = {
-        content: editorContent,
-        baseCommitSha: wikiData.currentCommitSha,
+    drafts[session.pageId] = {
+        pageId: session.pageId,
+        originalContent: session.originalContent,
+        baseSha: session.baseSha,
+        content: session.content,
         timestamp: Date.now()
     };
-    localStorage.setItem('pageDrafts', JSON.stringify(drafts));
+    localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(drafts));
 }
 
 function loadDraft(pageId) {
-    const drafts = JSON.parse(localStorage.getItem('pageDrafts') || '{}');
+    const drafts = readDrafts();
     return drafts[pageId] || null;
 }
 
 function clearDraft(pageId) {
-    const drafts = JSON.parse(localStorage.getItem('pageDrafts') || '{}');
+    const drafts = readDrafts();
     delete drafts[pageId];
-    localStorage.setItem('pageDrafts', JSON.stringify(drafts));
+    localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(drafts));
 }
 
 function setupInternalLinks() {
@@ -447,7 +464,7 @@ function revokeBlobUrls() {
 
 async function renderPageContent() {
     const page = wikiData.pagesById[currentPage];
-    if (!page || !page.markdown) return;
+    if (!page || !page.loaded) return;
     
     let htmlContent = md.render(page.markdown);
     htmlContent = htmlContent.replace(/<img src="images\//g, '<img data-src="images/');
@@ -469,6 +486,7 @@ function createBlobFromBase64(base64Image) {
 }
 
 async function loadImages() {
+    const sequence = navigationSequence;
     const images = document.querySelectorAll('#content img[data-src]');
     
     for (const img of images) {
@@ -489,6 +507,7 @@ async function loadImages() {
                     base64Image = blobData.content.replace(/[\n\r]/g, '');
                 }
                 
+                if (sequence !== navigationSequence || !img.isConnected) return;
                 const blobUrl = createBlobFromBase64(base64Image);
                 img.src = blobUrl;
                 img.removeAttribute('data-src');
@@ -512,52 +531,50 @@ function expandAncestors(pageId) {
     }
 }
 
-let isHandlingPopstate = false;
-
 async function loadPage(pageId, skipHistory = false) {
-    if (isEditMode && currentPage && currentPage !== pageId) {
+    const page = wikiData.pagesById[pageId];
+    if (!page || editingSession?.saving) return false;
+    if (editingSession) {
+        if (!canLeaveNewPage()) return false;
         saveDraft();
         closeEditMode();
     }
-    
+
+    // Only the latest navigation may publish its result or restore its draft.
+    const sequence = ++navigationSequence;
+    pageReady = false;
     revokeBlobUrls();
-    
-    const page = wikiData.pagesById[pageId];
-    if (!page) return;
-    
     expandAncestors(pageId);
     currentPage = pageId;
-    
-    if (!page.loaded) {
-        document.getElementById('content').innerHTML = '<p style="color: #999;">Loading...</p>';
-        await fetchPageContent(pageId);
-        updateSearchIndex();
-    } else {
-        await syncCurrentPageWithRemote();
-    }
-    
-    await renderPageContent();
     renderSidebar();
-    
-    setTimeout(() => {
-        const activeLink = document.querySelector('.page-link.active, .child-link.active');
-        if (activeLink) {
-            activeLink.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-        }
-    }, 100);
-    
     updateMoveButtons();
-    
     sessionStorage.setItem('currentPage', pageId);
-    
-    if (!skipHistory && !isHandlingPopstate) {
-        const url = `#${pageId}`;
-        history.pushState({ pageId }, '', url);
+    if (!skipHistory) {
+        history.pushState({ pageId }, '', `#${pageId}`);
     }
-    
-    const draft = loadDraft(pageId);
-    if (draft && !isMoveMode) {
-        enterEditMode(draft);
+
+    document.getElementById('content').innerHTML = '<p style="color: #999;">Loading...</p>';
+    showStatus('', '');
+    try {
+        const remotePage = await readRemotePage(pageId);
+        if (sequence !== navigationSequence) return false;
+        Object.assign(page, remotePage);
+        localStorage.setItem('wikiDataCache_v2', JSON.stringify(wikiData));
+        updateSearchIndex();
+        await renderPageContent();
+        if (sequence !== navigationSequence) return false;
+        pageReady = true;
+        renderSidebar();
+        updateMoveButtons();
+        document.querySelector('.page-link.active, .child-link.active')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        if (!isMoveMode) restoreDraft(page);
+        return true;
+    } catch (error) {
+        if (sequence !== navigationSequence) return false;
+        document.getElementById('content').textContent = 'Unable to load this page. Select it again to retry.';
+        showStatus('Failed to load page. Select it again to retry. Your saved draft has been kept.', 'error');
+        console.error('Failed to load page:', pageId, error);
+        return false;
     }
 }
 
@@ -615,10 +632,14 @@ async function login() {
 }
 
 function logout() {
+    if (editingSession?.saving || !canLeaveNewPage()) return;
+    saveDraft();
+    closeEditMode();
+    ++navigationSequence;
+    pageReady = false;
     clearStoredToken();
     sessionStorage.removeItem('currentPage');
     localStorage.removeItem('wikiDataCache_v2');
-    localStorage.removeItem('pageDrafts');
     localStorage.removeItem('expandedParents');
     
     githubToken = null;
@@ -634,39 +655,60 @@ function logout() {
     document.getElementById('error-message').style.display = 'none';
 }
 
-async function enterEditMode(draft = null) {
-    const page = wikiData.pagesById[currentPage];
+function restoreDraft(page) {
+    const draft = loadDraft(page.id);
+    if (!draft) return false;
+    if (typeof draft.content !== 'string' || (draft.pageId && draft.pageId !== page.id)) {
+        showStatus('This saved draft could not be read. It has been kept in browser storage.', 'error');
+        return true;
+    }
+    // Unexpired drafts are kept even when there is nothing to restore.
+    if (draft.content === page.markdown || draft.content === draft.originalContent) return false;
+    const verified = typeof draft.originalContent === 'string' && draft.baseSha === page.contentSha;
+    if (!verified) {
+        const reason = draft.baseSha
+            ? 'This page changed since your draft was started.'
+            : 'This older draft has no saved original version to compare against.';
+        if (!confirm(`${reason}\n\nOpen the saved draft? Cancel shows the published page and keeps the draft.`)) {
+            return true;
+        }
+    }
+    enterEditMode({
+        kind: 'existing',
+        pageId: page.id,
+        originalContent: draft.originalContent ?? page.markdown,
+        baseSha: draft.baseSha ?? page.contentSha,
+        content: draft.content
+    });
+    saveDraft();
+    return true;
+}
 
+function editCurrentPage() {
+    if (!pageReady || editingSession) return;
+    const page = wikiData.pagesById[currentPage];
+    if (!restoreDraft(page)) {
+        enterEditMode({
+            kind: 'existing',
+            pageId: page.id,
+            originalContent: page.markdown,
+            baseSha: page.contentSha,
+            content: page.markdown
+        });
+    }
+}
+
+function enterEditMode(session) {
+    if (!pageReady || editingSession) return;
+    editingSession = session;
     const statusMsg = document.getElementById('status-message');
     statusMsg.textContent = '';
     statusMsg.className = '';
-
-    if (!page.loaded && !draft) {
-        await fetchPageContent(currentPage);
-    }
-    
-    await syncCurrentPageWithRemote();
-    
-    editStartSha = page.contentSha;
-    
-    if (draft && draft.baseCommitSha && draft.baseCommitSha !== wikiData.currentCommitSha) {
-        showStatus('⚠️ Warning: Page was updated since this draft was created. Save may overwrite remote changes.', 'error');
-        document.getElementById('save-button').style.background = '#cc6600';
-    }
-    
     const viewLine = getTopVisibleLineFromView();
-
-    if (!draft) {
-        originalMarkdown = page.markdown;
-        document.getElementById('markdown-editor').value = page.markdown;
-    } else {
-        document.getElementById('markdown-editor').value = draft.content;
-    }
-
+    document.getElementById('markdown-editor').value = session.content;
     document.getElementById('view-mode').style.display = 'none';
     document.getElementById('edit-mode').style.display = 'flex';
     document.getElementById('edit-button').textContent = 'View';
-    isEditMode = true;
     if (window.innerWidth <= 768) {
         sidebarWasCollapsedBeforeEdit = document.getElementById('sidebar').classList.contains('collapsed');
         setSidebarCollapsed(true);
@@ -785,7 +827,9 @@ function getTopVisibleLineFromEditor() {
 let sidebarWasCollapsedBeforeEdit = null;
 
 function closeEditMode() {
-    const editorLine = isEditMode ? getTopVisibleLineFromEditor() : null;
+    const editorLine = editingSession ? getTopVisibleLineFromEditor() : null;
+    clearTimeout(autoSaveTimer);
+    autoSaveTimer = null;
 
     document.getElementById('view-mode').style.display = 'block';
     document.getElementById('edit-mode').style.display = 'none';
@@ -793,9 +837,7 @@ function closeEditMode() {
     document.getElementById('save-button').style.background = '';
     document.getElementById('status-message').className = '';
     document.getElementById('status-message').textContent = '';
-    isEditMode = false;
-    isNewPage = false;
-    editStartSha = null;
+    editingSession = null;
     if (sidebarWasCollapsedBeforeEdit === false) {
         setSidebarCollapsed(false);
     }
@@ -805,37 +847,26 @@ function closeEditMode() {
 }
 
 function startNewPage() {
-    const existingDraft = loadDraft(currentPage);
-    if (existingDraft && isEditMode && !isNewPage) {
-        if (!confirm('You have an unsaved draft for this page. Creating a new page will discard that draft.\n\nContinue?')) {
-            return;
-        }
-        clearDraft(currentPage);
-    }
-    
-    isNewPage = true;
-    originalMarkdown = '';
-
-    const statusMsg = document.getElementById('status-message');
-    statusMsg.textContent = '';
-    statusMsg.className = '';
-
-    document.getElementById('markdown-editor').value = '# \n\n';
-    document.getElementById('view-mode').style.display = 'none';
-    document.getElementById('edit-mode').style.display = 'flex';
-    document.getElementById('edit-button').textContent = 'View';
-    isEditMode = true;
+    if (!pageReady || editingSession) return;
+    enterEditMode({
+        kind: 'new',
+        parentPageId: currentPage,
+        originalContent: '# \n\n',
+        content: '# \n\n'
+    });
     updateMoveButtons();
-    if (window.innerWidth <= 768) {
-        sidebarWasCollapsedBeforeEdit = document.getElementById('sidebar').classList.contains('collapsed');
-        setSidebarCollapsed(true);
-    }
-    
-    setTimeout(() => {
-        const editor = document.getElementById('markdown-editor');
-        editor.focus();
-        editor.setSelectionRange(2, 2);
-    }, 100);
+    const editor = document.getElementById('markdown-editor');
+    editor.focus();
+    editor.setSelectionRange(2, 2);
+}
+
+function hasUnsavedChanges() {
+    return editingSession && document.getElementById('markdown-editor').value !== editingSession.originalContent;
+}
+
+function canLeaveNewPage() {
+    return editingSession?.kind !== 'new' || !hasUnsavedChanges()
+        || confirm('This new page has not been saved. Discard it and leave?');
 }
 
 function startMoveMode() {
@@ -864,6 +895,9 @@ function updateMoveButtons() {
     
     if (!deleteBtn || !moveBtn || !newPageBtn || !editBtn) {
         return;
+    }
+    for (const button of [deleteBtn, moveBtn, newPageBtn, editBtn]) {
+        button.disabled = !pageReady || !!editingSession?.saving;
     }
     
     if (!currentPage || !wikiData || !wikiData.pagesById) {
@@ -898,7 +932,7 @@ function updateMoveButtons() {
         moveBtn.style.display = canMoveOrDelete ? 'inline-block' : 'none';
         moveBtn.textContent = 'Move';
         newPageBtn.style.display = 'inline-block';
-        editBtn.textContent = isEditMode ? 'View' : 'Edit';
+        editBtn.textContent = editingSession ? 'View' : 'Edit';
     }
 }
 
@@ -1089,16 +1123,15 @@ async function deletePage() {
 }
 
 function cancelEdit() {
-    const currentContent = document.getElementById('markdown-editor').value;
-    
-    if (currentContent !== originalMarkdown) {
+    if (!editingSession || editingSession.saving) return;
+    if (hasUnsavedChanges()) {
         if (!confirm('You have unsaved changes. Are you sure you want to discard them?')) {
             return;
         }
     }
     
-    if (currentPage) {
-        clearDraft(currentPage);
+    if (editingSession.kind === 'existing') {
+        clearDraft(editingSession.pageId);
     }
     closeEditMode();
 }
@@ -1147,36 +1180,41 @@ async function performAction(def) {
 }
 
 async function saveEdit() {
+    const session = editingSession;
+    if (!session || session.saving) return;
     const newContent = document.getElementById('markdown-editor').value;
+    session.content = newContent;
     
     if (!newContent.trim()) {
         showStatus('Page cannot be empty', 'error');
         return;
     }
     
-    if (isNewPage) {
+    if (session.kind === 'new') {
         await saveNewPage(newContent);
         return;
     }
 
-    const page = wikiData.pagesById[currentPage];
+    const page = wikiData.pagesById[session.pageId];
 
-    if (editStartSha && editStartSha !== page.contentSha) {
+    if (newContent === session.originalContent) {
+        showStatus('No changes to save', 'error');
+        return;
+    }
+
+    if (session.baseSha !== page.contentSha) {
         if (!confirm('⚠️ WARNING: This page was updated remotely since you started editing.\n\nSaving will OVERWRITE the remote changes.\n\nAre you sure you want to continue?')) {
             return;
         }
     }
 
-    if (newContent === originalMarkdown) {
-        showStatus('No changes to save', 'error');
-        return;
-    }
-
-    document.getElementById('save-button').disabled = true;
+    saveDraft();
+    setEditorSaving(true);
     showStatus('Saving to GitHub...', 'success');
 
-    const filePath = `${CONTENT_PATH}/${currentPage}.md`;
-    const editedPageId = currentPage;
+    const filePath = `${CONTENT_PATH}/${session.pageId}.md`;
+    const editedPageId = session.pageId;
+    const expectedSha = page.contentSha;
 
     try {
         await performAction({
@@ -1186,7 +1224,7 @@ async function saveEdit() {
                     body: JSON.stringify({
                         message: `Update ${editedPageId}`,
                         content: encodeUtf8Base64(newContent),
-                        sha: page.contentSha
+                        sha: expectedSha
                     })
                 });
                 return {
@@ -1195,40 +1233,52 @@ async function saveEdit() {
                 };
             },
             applyPatch: ({ contentSha, commitSha }) => {
+                ++navigationSequence;
                 page.markdown = newContent;
                 page.loaded = true;
                 page.contentSha = contentSha || page.contentSha;
                 page.title = newContent.match(/^#\s+(.+)$/m)?.[1] || page.title;
                 if (commitSha) wikiData.currentCommitSha = commitSha;
-                originalMarkdown = newContent;
+                session.originalContent = newContent;
+                session.baseSha = page.contentSha;
                 clearDraft(editedPageId);
             }
         });
 
         closeEditMode();
-        document.getElementById('save-button').disabled = false;
         showStatus('Saved!', 'success');
     } catch (error) {
         if (error.status === 409) {
-            showStatus('⚠️ Save failed: Remote was updated. Cancel/stash this edit and refresh to get latest.', 'error');
+            showStatus('⚠️ This page changed remotely. Your draft is saved. Select this page again to reload and review it.', 'error');
         } else if (error.status === 404) {
             showStatus('⚠️ This page no longer exists remotely. Refresh to see current state.', 'error');
         } else {
             showStatus('Failed to save: ' + error.message, 'error');
         }
-        document.getElementById('save-button').disabled = false;
+    } finally {
+        setEditorSaving(false);
     }
 }
 
+function setEditorSaving(saving) {
+    if (editingSession) editingSession.saving = saving;
+    document.getElementById('save-button').disabled = saving;
+    document.getElementById('cancel-edit-button-bottom').disabled = saving;
+    document.getElementById('markdown-editor').readOnly = saving;
+    document.querySelectorAll('#editor-toolbar button').forEach(button => button.disabled = saving);
+    updateMoveButtons();
+}
+
 async function saveNewPage(newContent) {
-    const parentPageId = currentPage;
+    const session = editingSession;
+    const parentPageId = session.parentPageId;
     const baseName = generateFilename(newContent);
     const uniqueName = getUniqueFilename(parentPageId, baseName);
     const newPageId = parentPageId ? `${parentPageId}/${uniqueName}` : uniqueName;
     const filePath = `${CONTENT_PATH}/${newPageId}.md`;
     const title = newContent.match(/^#\s+(.+)$/m)?.[1] || uniqueName;
 
-    document.getElementById('save-button').disabled = true;
+    setEditorSaving(true);
     showStatus('Saving to GitHub...', 'success');
 
     try {
@@ -1267,19 +1317,16 @@ async function saveNewPage(newContent) {
                 }
                 if (commitSha) wikiData.currentCommitSha = commitSha;
 
-                if (parentPageId) clearDraft(parentPageId);
-                clearDraft(newPageId);
                 expandAncestors(newPageId);
+                ++navigationSequence;
                 currentPage = newPageId;
-                originalMarkdown = newContent;
-                isNewPage = false;
+                session.originalContent = newContent;
                 sessionStorage.setItem('currentPage', newPageId);
                 history.pushState({ pageId: newPageId }, '', `#${newPageId}`);
             }
         });
 
         closeEditMode();
-        document.getElementById('save-button').disabled = false;
         showStatus('Saved!', 'success');
     } catch (error) {
         if (error.status === 422) {
@@ -1288,7 +1335,8 @@ async function saveNewPage(newContent) {
         } else {
             showStatus('Failed to save: ' + error.message, 'error');
         }
-        document.getElementById('save-button').disabled = false;
+    } finally {
+        setEditorSaving(false);
     }
 }
 
@@ -1315,6 +1363,7 @@ function showStatus(message, type = '') {
 }
 
 function insertMarkdown(before, after) {
+    if (!editingSession || editingSession.saving) return;
     const editor = document.getElementById('markdown-editor');
     const start = editor.selectionStart;
     const end = editor.selectionEnd;
@@ -1322,6 +1371,7 @@ function insertMarkdown(before, after) {
     const newText = before + selectedText + after;
     
     editor.value = editor.value.substring(0, start) + newText + editor.value.substring(end);
+    editor.dispatchEvent(new Event('input'));
     
     const newCursorPos = selectedText ? start + newText.length : start + before.length;
     editor.focus();
@@ -1420,11 +1470,13 @@ function renderWikiLinkResults() {
 }
 
 function insertWikiLink(page) {
+    if (!editingSession || editingSession.saving) return;
     const editor = document.getElementById('markdown-editor');
     const sel = wikiLinkPickerSelection || { start: editor.selectionStart, end: editor.selectionEnd, text: '' };
     const linkText = sel.text.trim() || page.title;
     const linkMarkdown = `[${linkText}](${page.id})`;
     editor.value = editor.value.substring(0, sel.start) + linkMarkdown + editor.value.substring(sel.end);
+    editor.dispatchEvent(new Event('input'));
     const cursorPos = sel.start + linkMarkdown.length;
     closeWikiLinkPicker();
     editor.focus();
@@ -1433,6 +1485,7 @@ function insertWikiLink(page) {
 }
 
 function insertLink() {
+    if (!editingSession || editingSession.saving) return;
     const editor = document.getElementById('markdown-editor');
     
     let start = editor.selectionStart;
@@ -1448,6 +1501,7 @@ function insertLink() {
     if (!selectedText) {
         const linkMarkdown = `[link text]()`;
         editor.value = editor.value.substring(0, start) + linkMarkdown + editor.value.substring(end);
+        editor.dispatchEvent(new Event('input'));
         const cursorPos = start + linkMarkdown.length - 1;
         editor.focus();
         editor.setSelectionRange(cursorPos, cursorPos);
@@ -1460,6 +1514,7 @@ function insertLink() {
     const linkMarkdown = `[${linkText}](${pageUrl})`;
     
     editor.value = editor.value.substring(0, start) + linkMarkdown + editor.value.substring(end);
+    editor.dispatchEvent(new Event('input'));
     
     const cursorPos = start + linkMarkdown.length;
     editor.focus();
@@ -1568,6 +1623,8 @@ function debouncedSearch(query) {
 }
 
 async function handleImageUpload(event) {
+    const session = editingSession;
+    if (!session || session.saving) return;
     const file = event.target.files[0];
     if (!file) return;
     
@@ -1603,6 +1660,7 @@ async function handleImageUpload(event) {
                 });
                 
                 const relativeImagePath = `images/${fileName}`;
+                if (editingSession !== session || session.saving) return;
                 insertMarkdown(`![${file.name}](`, `${relativeImagePath})`);
                 
                 showStatus('Image uploaded!', 'success');
@@ -1637,10 +1695,10 @@ document.getElementById('logout-button').addEventListener('click', logout);
 document.getElementById('edit-button').addEventListener('click', () => {
     if (isMoveMode) {
         cancelMoveMode();
-    } else if (isEditMode) {
+    } else if (editingSession) {
         cancelEdit();
     } else {
-        enterEditMode();
+        editCurrentPage();
     }
 });
 document.getElementById('move-button').addEventListener('click', () => {
@@ -1656,11 +1714,14 @@ document.getElementById('cancel-edit-button-bottom').addEventListener('click', c
 document.getElementById('save-button').addEventListener('click', saveEdit);
 
 document.getElementById('markdown-editor').addEventListener('input', () => {
+    const session = editingSession;
+    if (!session || session.saving) return;
+    session.content = document.getElementById('markdown-editor').value;
     if (autoSaveTimer) {
         clearTimeout(autoSaveTimer);
     }
     autoSaveTimer = setTimeout(() => {
-        saveDraft();
+        if (editingSession === session) saveDraft();
     }, 2000);
 });
 
@@ -1712,8 +1773,26 @@ document.getElementById('wiki-link-search').addEventListener('keydown', (e) => {
     }
 });
 
-document.getElementById('search-box').addEventListener('input', (e) => {
+const searchBox = document.getElementById('search-box');
+const searchResults = document.getElementById('search-results');
+
+searchBox.addEventListener('input', (e) => {
     debouncedSearch(e.target.value);
+});
+
+searchBox.addEventListener('focus', () => {
+    if (searchBox.value.trim()) {
+        searchPages(searchBox.value);
+    }
+});
+
+document.addEventListener('click', (e) => {
+    if (e.target === searchBox || searchResults.contains(e.target)) return;
+    if (searchDebounceTimer) {
+        clearTimeout(searchDebounceTimer);
+        searchDebounceTimer = null;
+    }
+    searchResults.classList.remove('active');
 });
 
 function applySidebarWidth() {
@@ -1856,22 +1935,27 @@ document.addEventListener('keydown', (e) => {
 });
 
 document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && wikiData && currentPage) {
+    if (document.hidden) {
+        saveDraft();
+    } else if (wikiData && currentPage) {
         syncCurrentPageWithRemote();
     }
 });
 
+window.addEventListener('beforeunload', (event) => {
+    saveDraft();
+    if (editingSession?.saving || (editingSession?.kind === 'new' && hasUnsavedChanges())) {
+        event.preventDefault();
+        event.returnValue = '';
+    }
+});
+
 window.addEventListener('popstate', async (e) => {
-    if (e.state && e.state.pageId && wikiData) {
-        isHandlingPopstate = true;
-        await loadPage(e.state.pageId, true);
-        isHandlingPopstate = false;
-    } else if (location.hash) {
-        const pageId = location.hash.substring(1);
-        if (wikiData && wikiData.pagesById[pageId]) {
-            isHandlingPopstate = true;
-            await loadPage(pageId, true);
-            isHandlingPopstate = false;
+    const pageId = e.state?.pageId || location.hash.substring(1);
+    if (wikiData?.pagesById[pageId]) {
+        const loaded = await loadPage(pageId, true);
+        if (!loaded && currentPage) {
+            history.replaceState({ pageId: currentPage }, '', `#${currentPage}`);
         }
     }
 });
@@ -1885,6 +1969,10 @@ if (window.visualViewport) {
 }
 window.addEventListener('resize', updateViewportHeight);
 updateViewportHeight();
+
+// Retire all drafts from the previous format on the first load of this version.
+localStorage.removeItem('pageDrafts');
+readDrafts();
 
 const savedToken = getStoredToken();
 if (savedToken) {
