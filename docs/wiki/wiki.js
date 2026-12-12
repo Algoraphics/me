@@ -963,13 +963,14 @@ async function executeMove(newParentId) {
         await performAction({
             run: async () => {
                 const oldData = await githubAPI(`/repos/${REPO_OWNER}/${REPO_NAME}/contents/${oldPath}`);
-                const content = atob(oldData.content.replace(/\n/g, ''));
+                const encodedContent = oldData.content.replace(/\n/g, '');
+                const content = decodeBase64Utf8(encodedContent);
 
                 const created = await githubAPI(`/repos/${REPO_OWNER}/${REPO_NAME}/contents/${newPath}`, {
                     method: 'PUT',
                     body: JSON.stringify({
                         message: `Move ${oldId} to ${newId}`,
-                        content: btoa(content),
+                        content: encodedContent,
                         sha: null
                     })
                 });
@@ -1626,6 +1627,15 @@ function debouncedSearch(query) {
     }, 300);
 }
 
+function createImageFilename(originalName) {
+    const sanitizedName = originalName.replace(/[^a-zA-Z0-9.-]/g, '_');
+    const dot = sanitizedName.lastIndexOf('.');
+    const hasExtension = dot > 0 && dot < sanitizedName.length - 1;
+    const stem = hasExtension ? sanitizedName.slice(0, dot) : sanitizedName;
+    const extension = hasExtension ? sanitizedName.slice(dot) : '';
+    return `${stem}-${crypto.randomUUID()}${extension}`;
+}
+
 async function handleImageUpload(event) {
     const session = editingSession;
     if (!session || session.saving) return;
@@ -1643,23 +1653,14 @@ async function handleImageUpload(event) {
         const reader = new FileReader();
         reader.onload = async (e) => {
             const base64Content = e.target.result.split(',')[1];
-            const fileName = file.name.replace(/[^a-zA-Z0-9.-]/g, '_');
-            const imagePath = `${IMAGES_PATH}/${fileName}`;
-            
             try {
-                let sha = null;
-                try {
-                    const existing = await githubAPI(`/repos/${REPO_OWNER}/${REPO_NAME}/contents/${imagePath}`);
-                    sha = existing.sha;
-                } catch (e) {
-                }
-                
+                const fileName = createImageFilename(file.name);
+                const imagePath = `${IMAGES_PATH}/${fileName}`;
                 await githubAPI(`/repos/${REPO_OWNER}/${REPO_NAME}/contents/${imagePath}`, {
                     method: 'PUT',
                     body: JSON.stringify({
                         message: `Upload image: ${fileName}`,
-                        content: base64Content,
-                        sha: sha
+                        content: base64Content
                     })
                 });
                 
