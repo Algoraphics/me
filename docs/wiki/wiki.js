@@ -1,6 +1,7 @@
 const REPO_OWNER = 'Algoraphics';
 const REPO_NAME = 'Vivarium';
 const CONTENT_PATH = 'content';
+const DEFAULT_PAGE_ID = 'memory';
 const IMAGES_PATH = 'images';
 const TOKEN_EXPIRY_DAYS = 3;
 const DRAFT_STORAGE_KEY = 'pageDrafts_v2';
@@ -531,6 +532,10 @@ function expandAncestors(pageId) {
     }
 }
 
+function resolveWikiPageId(pageId) {
+    return pageId === 'home' ? DEFAULT_PAGE_ID : pageId;
+}
+
 async function loadPage(pageId, skipHistory = false) {
     const page = wikiData.pagesById[pageId];
     if (!page || editingSession?.saving) return false;
@@ -612,14 +617,13 @@ async function login() {
             document.getElementById('index-button').disabled = true;
         }
         
-        const lastPage = sessionStorage.getItem('currentPage') || 'home';
-        const initialPageId = location.hash ? location.hash.substring(1) : lastPage;
-        if (wikiData.pagesById[initialPageId]) {
-            history.replaceState({ pageId: initialPageId }, '', `#${initialPageId}`);
-            loadPage(initialPageId, true);
-        } else {
-            loadPage(lastPage, true);
-        }
+        const linkedPageId = resolveWikiPageId(location.hash.substring(1));
+        const savedPageId = resolveWikiPageId(sessionStorage.getItem('currentPage'));
+        const initialPageId = [linkedPageId, savedPageId].find(
+            pageId => pageId && Object.hasOwn(wikiData.pagesById, pageId)
+        ) ?? DEFAULT_PAGE_ID;
+        history.replaceState({ pageId: initialPageId }, '', `#${initialPageId}`);
+        loadPage(initialPageId, true);
         updateMoveButtons();
     } catch (error) {
         console.error('Login failed:', error);
@@ -913,9 +917,9 @@ function updateMoveButtons() {
         return;
     }
     
-    const isHomePage = currentPage === 'home';
+    const isDefaultPage = currentPage === DEFAULT_PAGE_ID;
     const hasChildren = page.children && page.children.length > 0;
-    const canMoveOrDelete = !isHomePage && !hasChildren;
+    const canMoveOrDelete = !isDefaultPage && !hasChildren;
     
     if (isMoveMode) {
         deleteBtn.style.display = 'none';
@@ -1951,11 +1955,14 @@ window.addEventListener('beforeunload', (event) => {
 });
 
 window.addEventListener('popstate', async (e) => {
-    const pageId = e.state?.pageId || location.hash.substring(1);
-    if (wikiData?.pagesById[pageId]) {
+    const requestedPageId = e.state?.pageId || location.hash.substring(1);
+    const pageId = resolveWikiPageId(requestedPageId);
+    if (wikiData && Object.hasOwn(wikiData.pagesById, pageId)) {
         const loaded = await loadPage(pageId, true);
         if (!loaded && currentPage) {
             history.replaceState({ pageId: currentPage }, '', `#${currentPage}`);
+        } else if (loaded && pageId !== requestedPageId) {
+            history.replaceState({ pageId }, '', `#${pageId}`);
         }
     }
 });
