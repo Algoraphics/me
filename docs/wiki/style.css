@@ -723,6 +723,44 @@
             background: none;
         }
         
+        #content .table-scroll {
+            max-width: 100%;
+            overflow-x: auto;
+            margin: 1em 0;
+            border-radius: 4px;
+        }
+
+        #content .table-scroll:focus-visible {
+            outline: 2px solid #ffd700;
+            outline-offset: 2px;
+        }
+
+        #content table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 0.95em;
+        }
+
+        #content th,
+        #content td {
+            min-width: 7rem;
+            padding: 8px 12px;
+            border: 1px solid #4c4c4c;
+            vertical-align: top;
+            overflow-wrap: anywhere;
+        }
+
+        #content th {
+            background: #383838;
+            color: #ffed4e;
+            text-align: left;
+            font-weight: 600;
+        }
+
+        #content tbody tr:nth-child(even) {
+            background: #282828;
+        }
+
         #content img {
             max-width: 100%;
             height: auto;

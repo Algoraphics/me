@@ -470,7 +470,17 @@ async function renderPageContent() {
     let htmlContent = md.render(page.markdown);
     htmlContent = htmlContent.replace(/<img src="images\//g, '<img data-src="images/');
     
-    document.getElementById('content').innerHTML = htmlContent;
+    const content = document.getElementById('content');
+    content.innerHTML = htmlContent;
+    content.querySelectorAll('table').forEach(table => {
+        const wrapper = document.createElement('div');
+        wrapper.className = 'table-scroll';
+        wrapper.tabIndex = 0;
+        wrapper.setAttribute('role', 'region');
+        wrapper.setAttribute('aria-label', 'Scrollable table');
+        table.before(wrapper);
+        wrapper.appendChild(table);
+    });
     setupInternalLinks();
     await loadImages();
 }
