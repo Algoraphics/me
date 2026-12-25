@@ -1848,8 +1848,7 @@ function setSidebarCollapsed(collapsed) {
 
 document.getElementById('collapse-all-button').addEventListener('click', (e) => {
     e.stopPropagation();
-    const topLevel = new Set(wikiData.tree);
-    expandedParents = new Set([...expandedParents].filter(id => topLevel.has(id)));
+    expandedParents.clear();
     saveExpandedState();
     renderSidebar();
 });
