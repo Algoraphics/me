@@ -556,6 +556,7 @@ async function loadPage(pageId, skipHistory = false) {
     }
 
     // Only the latest navigation may publish its result or restore its draft.
+    const previousPage = currentPage;
     const sequence = ++navigationSequence;
     pageReady = false;
     revokeBlobUrls();
@@ -581,7 +582,13 @@ async function loadPage(pageId, skipHistory = false) {
         pageReady = true;
         renderSidebar();
         updateMoveButtons();
-        document.querySelector('.page-link.active, .child-link.active')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        if (isMobileWiki() && !skipHistory && !isMoveMode) {
+            setSidebarCollapsed(true);
+            if (previousPage !== pageId) document.getElementById('content-wrapper').scrollTop = 0;
+        } else {
+            document.querySelector('.page-link.active, .child-link.active')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }
+        if (isMoveMode && isMobileWiki()) setSidebarCollapsed(false);
         if (!isMoveMode) restoreDraft(page);
         return true;
     } catch (error) {
@@ -614,6 +621,7 @@ async function login() {
         
         document.getElementById('login-screen').style.display = 'none';
         document.getElementById('wiki-container').style.display = 'flex';
+        applySidebarWidth();
         document.documentElement.style.visibility = 'visible';
         
         loadExpandedState();
@@ -892,6 +900,7 @@ function startMoveMode() {
     
     isMoveMode = true;
     pageToMove = currentPage;
+    if (isMobileWiki()) setSidebarCollapsed(false);
     updateMoveButtons();
 }
 
@@ -1810,39 +1819,91 @@ document.addEventListener('click', (e) => {
     searchResults.classList.remove('active');
 });
 
+// The mobile drawer has its own height/state, independent of the desktop sidebar.
+const MOBILE_DRAWER_MIN = 0.50;
+const MOBILE_DRAWER_MAX = 0.75;
+const MOBILE_DRAWER_DEFAULT = 0.60;
+let mobileDrawerGesture = null;
+
+function isMobileWiki() {
+    return window.innerWidth <= 768;
+}
+
+function clampDrawer(value, min, max) {
+    return Math.min(max, Math.max(min, value));
+}
+
+function mobileDrawerLimits() {
+    const main = document.getElementById('main-content');
+    const header = document.getElementById('header');
+    const viewport = window.visualViewport?.height || window.innerHeight;
+    const available = Math.max(1, main.clientHeight || (viewport - header.offsetHeight - 30));
+    return { available, min: available * MOBILE_DRAWER_MIN, max: available * MOBILE_DRAWER_MAX };
+}
+
+function savedMobileDrawerFraction() {
+    const value = Number.parseFloat(localStorage.getItem('mobileDrawerFraction'));
+    return Number.isFinite(value) ? clampDrawer(value, MOBILE_DRAWER_MIN, MOBILE_DRAWER_MAX) : MOBILE_DRAWER_DEFAULT;
+}
+
+// Decide where a released resize settles. A deliberate pull from closed
+// opens at least the minimum; a drag from open below minimum closes.
+function mobileDrawerRelease(startHeight, previewHeight, limits) {
+    if (startHeight <= 0) {
+        const threshold = Math.min(72, limits.min * 0.30);
+        if (previewHeight < threshold) return 0;
+        if (previewHeight < limits.min) return savedMobileDrawerFraction() * limits.available;
+    } else if (previewHeight < limits.min - 12) {
+        return 0;
+    }
+    return clampDrawer(previewHeight, limits.min, limits.max);
+}
+
+function updateMobileDrawerButton(collapsed) {
+    const button = document.getElementById('mobile-drawer-toggle');
+    button.setAttribute('aria-expanded', String(!collapsed));
+    const label = collapsed ? 'Show page list' : 'Hide page list';
+    button.setAttribute('aria-label', label);
+    button.title = label;
+}
+
+function setMobileDrawerHeight(height) {
+    const sidebar = document.getElementById('sidebar');
+    const collapsed = height <= 0;
+    sidebar.style.height = Math.max(0, height) + 'px';
+    sidebar.style.maxHeight = sidebar.style.height;
+    sidebar.style.setProperty('--mobile-drawer-height', sidebar.style.height);
+    sidebar.classList.toggle('collapsed', collapsed);
+    sidebar.inert = collapsed;
+    updateMobileDrawerButton(collapsed);
+}
+
 function applySidebarWidth() {
     const sidebar = document.getElementById('sidebar');
-    const isMobile = window.innerWidth <= 768;
     const collapsed = sidebar.classList.contains('collapsed');
-    if (collapsed) {
+    if (isMobileWiki()) {
         sidebar.style.width = '';
-        sidebar.style.height = '';
-        sidebar.style.maxHeight = '';
-    } else if (isMobile) {
-        sidebar.style.width = '';
-        const savedHeight = localStorage.getItem('sidebarHeight');
-        if (savedHeight) {
-            sidebar.style.height = savedHeight + 'px';
-            sidebar.style.maxHeight = savedHeight + 'px';
-        } else {
-            sidebar.style.height = '';
-            sidebar.style.maxHeight = '';
-        }
+        if (mobileDrawerGesture?.active) return;
+        const limits = mobileDrawerLimits();
+        setMobileDrawerHeight(collapsed ? 0 : savedMobileDrawerFraction() * limits.available);
     } else {
+        sidebar.inert = false;
+        sidebar.style.removeProperty('--mobile-drawer-height');
         sidebar.style.height = '';
         sidebar.style.maxHeight = '';
         const saved = localStorage.getItem('sidebarWidth');
-        if (saved) sidebar.style.width = saved + 'px';
+        sidebar.style.width = !collapsed && saved ? saved + 'px' : '';
     }
 }
 
 function setSidebarCollapsed(collapsed) {
     const sidebar = document.getElementById('sidebar');
     const btn = document.getElementById('sidebar-toggle');
-    const isMobile = window.innerWidth <= 768;
+    const isMobile = isMobileWiki();
+    if (isMobile && collapsed && sidebar.contains(document.activeElement)) document.activeElement.blur();
     sidebar.classList.toggle('collapsed', collapsed);
     btn.textContent = collapsed ? (isMobile ? '▼' : '▶') : (isMobile ? '▲' : '◀');
-    localStorage.setItem('sidebarCollapsed', collapsed);
+    localStorage.setItem(isMobile ? 'mobileSidebarCollapsed' : 'sidebarCollapsed', collapsed);
     applySidebarWidth();
 }
 
@@ -1858,6 +1919,12 @@ document.getElementById('sidebar-toggle').addEventListener('click', () => {
     setSidebarCollapsed(!sidebar.classList.contains('collapsed'));
 });
 
+document.getElementById('mobile-drawer-toggle').addEventListener('click', () => {
+    if (!isMobileWiki()) return;
+    const sidebar = document.getElementById('sidebar');
+    setSidebarCollapsed(!sidebar.classList.contains('collapsed'));
+});
+
 document.getElementById('sidebar').addEventListener('click', (e) => {
     const sidebar = document.getElementById('sidebar');
     if (!sidebar.classList.contains('collapsed') || window.innerWidth <= 768) return;
@@ -1866,7 +1933,13 @@ document.getElementById('sidebar').addEventListener('click', (e) => {
 });
 
 function applySidebarState() {
-    const collapsed = localStorage.getItem('sidebarCollapsed') === 'true';
+    if (mobileDrawerGesture?.active) return;
+    const key = isMobileWiki() ? 'mobileSidebarCollapsed' : 'sidebarCollapsed';
+    const saved = localStorage.getItem(key);
+    // Preserve a phone's existing collapsed preference on first use.
+    const collapsed = saved === null && isMobileWiki()
+        ? localStorage.getItem('sidebarCollapsed') === 'true'
+        : saved === 'true';
     setSidebarCollapsed(collapsed);
 }
 
@@ -1942,6 +2015,104 @@ document.getElementById('search-clear').addEventListener('click', () => {
     document.addEventListener('touchend', endDrag);
 })();
 
+
+(function setupMobileDrawerGestures() {
+    const wrapper = document.getElementById('content-wrapper');
+    const main = document.getElementById('main-content');
+    const sidebar = document.getElementById('sidebar');
+    const bar = document.getElementById('page-header');
+    const threshold = 8;
+    let ignoreTapUntil = 0;
+
+    function start(e) {
+        if (!isMobileWiki() || editingSession || e.touches.length !== 1) return;
+        const onBar = bar.contains(e.target);
+        const startHeight = sidebar.classList.contains('collapsed') ? 0 : sidebar.getBoundingClientRect().height;
+        // Keep ordinary document scrolling native when the drawer is closed.
+        if (!onBar && startHeight === 0) return;
+        const touch = e.touches[0];
+        mobileDrawerGesture = {
+            x: touch.clientX, y: touch.clientY, lastY: touch.clientY, onBar,
+            startHeight, previewHeight: startHeight, active: false, rejected: false,
+            limits: mobileDrawerLimits(), appliedOverflow: 0, lastDy: 0
+        };
+    }
+
+    function move(e) {
+        const g = mobileDrawerGesture;
+        if (!g || g.rejected) return;
+        if (e.touches.length !== 1 || !isMobileWiki() || editingSession) {
+            finish(e, true);
+            return;
+        }
+        const touch = e.touches[0];
+        const dy = touch.clientY - g.y;
+        const dx = touch.clientX - g.x;
+        if (!g.active) {
+            if (Math.max(Math.abs(dx), Math.abs(dy)) < threshold) return;
+            if (Math.abs(dx) >= Math.abs(dy) || (!g.onBar && dy >= 0)) {
+                g.rejected = true;
+                return;
+            }
+            if (!e.cancelable) { g.rejected = true; return; }
+            g.active = true;
+            main.classList.add('mobile-drawer-dragging');
+        }
+        if (e.cancelable) e.preventDefault();
+        // The bar resizes in either direction. Upward gestures over the
+        // document first consume drawer height, then scroll the document.
+        const rawHeight = g.startHeight + dy;
+        const preview = clampDrawer(rawHeight, 0, g.limits.max);
+        setMobileDrawerHeight(preview);
+        g.previewHeight = preview;
+        const overflow = Math.max(0, -rawHeight);
+        if (overflow !== g.appliedOverflow) {
+            wrapper.scrollTop += overflow - g.appliedOverflow;
+            g.appliedOverflow = overflow;
+        }
+        g.lastDy = dy;
+        g.lastY = touch.clientY;
+    }
+
+    function finish(e, cancelled = false) {
+        const g = mobileDrawerGesture;
+        mobileDrawerGesture = null;
+        if (!g || !g.active) return;
+        if (e.cancelable) e.preventDefault();
+        ignoreTapUntil = performance.now() + 350;
+        main.classList.remove('mobile-drawer-dragging');
+        if (!isMobileWiki()) {
+            applySidebarState();
+            return;
+        }
+        if (cancelled) {
+            setSidebarCollapsed(g.startHeight <= 0);
+            return;
+        }
+        // A document swipe dismisses rather than leaving a newly resized list.
+        const height = !g.onBar && g.lastDy < -threshold
+            ? 0
+            : mobileDrawerRelease(g.startHeight, g.previewHeight, g.limits);
+        if (height > 0) {
+            localStorage.setItem('mobileDrawerFraction', String(clampDrawer(height / g.limits.available, MOBILE_DRAWER_MIN, MOBILE_DRAWER_MAX)));
+        }
+        setSidebarCollapsed(height <= 0);
+    }
+
+    wrapper.addEventListener('touchstart', start, { passive: true });
+    wrapper.addEventListener('touchmove', move, { passive: false });
+    wrapper.addEventListener('touchend', e => finish(e), { passive: false });
+    wrapper.addEventListener('touchcancel', e => finish(e, true), { passive: false });
+    bar.addEventListener('click', e => {
+        // A drag that began on an action button must never trigger that action.
+        // Keep keyboard activation (detail 0) working.
+        if (e.detail !== 0 && performance.now() < ignoreTapUntil) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+        }
+    }, true);
+})();
+
 document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && isMoveMode) {
         cancelMoveMode();
@@ -1980,6 +2151,7 @@ window.addEventListener('popstate', async (e) => {
 function updateViewportHeight() {
     const h = window.visualViewport ? window.visualViewport.height : window.innerHeight;
     document.documentElement.style.setProperty('--vh', h + 'px');
+    if (isMobileWiki() && !mobileDrawerGesture?.active) requestAnimationFrame(applySidebarWidth);
 }
 if (window.visualViewport) {
     window.visualViewport.addEventListener('resize', updateViewportHeight);

@@ -654,6 +654,8 @@
             z-index: 5;
         }
         
+        #mobile-drawer-toggle { display: none; }
+
         #page-status {
             color: #ff6b6b;
             font-size: 14px;
@@ -940,4 +942,59 @@
                 width: 100%;
                 text-align: left;
             }
+        }
+
+        /* Mobile-only page-list drawer. The desktop divider and width stay unchanged. */
+        @media (max-width: 768px) {
+            #main-content { gap: 0; }
+            #main-content #resize-handle { display: none; }
+            #sidebar {
+                min-height: 0;
+                width: 100%;
+                flex: 0 0 auto;
+                margin: 0 0 10px;
+                overflow: hidden;
+                transition: height 160ms ease, max-height 160ms ease, margin-bottom 160ms ease;
+            }
+            #sidebar.collapsed {
+                visibility: hidden;
+                height: 0;
+                max-height: 0;
+                margin: 0;
+                cursor: auto;
+            }
+            #sidebar-toggle { display: none; }
+            #sidebar #pages-container { min-height: 0; }
+            #sidebar #search-results.active {
+                max-height: max(0px, calc(var(--mobile-drawer-height, 300px) - 56px));
+            }
+            #main-content.mobile-drawer-dragging #sidebar {
+                transition: none;
+            }
+            #page-header {
+                align-items: center;
+                touch-action: none;
+            }
+            #mobile-drawer-toggle {
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                flex: 0 0 auto;
+                min-width: 36px;
+                min-height: 34px;
+                padding: 6px;
+                background: #3d3d3d;
+            }
+            #mobile-drawer-toggle[aria-expanded="true"] { color: #ffd700; }
+            #page-status {
+                flex: 1 1 0;
+                width: auto;
+                min-width: 0;
+                overflow-wrap: anywhere;
+                padding: 2px;
+            }
+            #page-header > div:last-child { flex-shrink: 0; }
+        }
+        @media (max-width: 768px) and (prefers-reduced-motion: reduce) {
+            #sidebar { transition: none; }
         }
