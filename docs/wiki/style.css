@@ -948,6 +948,7 @@
         @media (max-width: 768px) {
             #main-content { gap: 0; }
             #main-content #resize-handle { display: none; }
+            #content-wrapper { overscroll-behavior-y: contain; }
             #sidebar {
                 min-height: 0;
                 width: 100%;
