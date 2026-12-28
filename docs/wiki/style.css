@@ -983,9 +983,18 @@
                 min-width: 36px;
                 min-height: 34px;
                 padding: 6px;
-                background: #3d3d3d;
+                color: #fff;
+                background: transparent;
+                border: 0;
+                border-radius: 0;
+                box-shadow: none;
+                cursor: grab;
+                -webkit-tap-highlight-color: transparent;
             }
-            #mobile-drawer-toggle[aria-expanded="true"] { color: #ffd700; }
+            #mobile-drawer-toggle:hover,
+            #mobile-drawer-toggle:active,
+            #mobile-drawer-toggle[aria-expanded="true"] { color: #fff; background: transparent; }
+            #mobile-drawer-toggle:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
             #page-status {
                 flex: 1 1 0;
                 width: auto;
