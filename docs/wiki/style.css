@@ -975,14 +975,14 @@
                 align-items: center;
                 touch-action: none;
             }
-            #mobile-drawer-toggle {
+            #page-header #mobile-drawer-toggle {
                 display: inline-flex;
                 align-items: center;
-                justify-content: center;
+                justify-content: flex-start;
                 flex: 0 0 auto;
                 min-width: 36px;
                 min-height: 34px;
-                padding: 6px;
+                padding: 5px 6px 5px 0;
                 color: #fff;
                 background: transparent;
                 border: 0;
