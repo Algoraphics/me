@@ -1923,7 +1923,9 @@ document.getElementById('sidebar-toggle').addEventListener('click', () => {
 document.getElementById('mobile-drawer-toggle').addEventListener('click', () => {
     if (!isMobileWiki()) return;
     const sidebar = document.getElementById('sidebar');
-    setSidebarCollapsed(!sidebar.classList.contains('collapsed'));
+    const wasCollapsed = sidebar.classList.contains('collapsed');
+    if (wasCollapsed) localStorage.setItem('mobileDrawerFraction', String(MOBILE_DRAWER_MAX));
+    setSidebarCollapsed(!wasCollapsed);
 });
 
 document.getElementById('sidebar').addEventListener('click', (e) => {
@@ -2029,9 +2031,9 @@ document.getElementById('search-clear').addEventListener('click', () => {
         if (!isMobileWiki() || editingSession || e.touches.length !== 1) return;
         const onBar = bar.contains(e.target);
         const startHeight = sidebar.classList.contains('collapsed') ? 0 : sidebar.getBoundingClientRect().height;
-        // A pull from the top may open the drawer, but never a gesture that
-        // started farther down the document and merely reaches the top.
-        const pullFromTop = !onBar && startHeight === 0 && wrapper.scrollTop <= 1;
+        // A pull that starts at the top may open or expand the drawer.
+        // Never interpret a gesture that merely reaches the top as a pull.
+        const pullFromTop = !onBar && wrapper.scrollTop <= 1;
         if (!onBar && startHeight === 0 && !pullFromTop) return;
         const touch = e.touches[0];
         mobileDrawerGesture = {
@@ -2053,7 +2055,7 @@ document.getElementById('search-clear').addEventListener('click', () => {
         const dx = touch.clientX - g.x;
         if (!g.active) {
             if (Math.max(Math.abs(dx), Math.abs(dy)) < threshold) return;
-            const wrongDocumentDirection = !g.onBar && (g.pullFromTop ? dy <= 0 : dy >= 0);
+            const wrongDocumentDirection = !g.onBar && (dy > 0 ? !g.pullFromTop : g.startHeight <= 0);
             if (Math.abs(dx) >= Math.abs(dy) || wrongDocumentDirection) {
                 g.rejected = true;
                 return;
