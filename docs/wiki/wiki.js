@@ -1847,17 +1847,11 @@ function savedMobileDrawerFraction() {
     return Number.isFinite(value) ? clampDrawer(value, MOBILE_DRAWER_MIN, MOBILE_DRAWER_MAX) : MOBILE_DRAWER_DEFAULT;
 }
 
-// Decide where a released resize settles. A deliberate pull from closed
-// opens at least the minimum; a drag from open below minimum closes.
-function mobileDrawerRelease(startHeight, previewHeight, limits) {
-    if (startHeight <= 0) {
-        const threshold = Math.min(72, limits.min * 0.30);
-        if (previewHeight < threshold) return 0;
-        if (previewHeight < limits.min) return savedMobileDrawerFraction() * limits.available;
-    } else if (previewHeight < limits.available * MOBILE_DRAWER_CLOSE) {
-        return 0;
-    }
-    return clampDrawer(previewHeight, limits.min, limits.max);
+// Snap based only on the released height, regardless of the gesture's start.
+function mobileDrawerRelease(previewHeight, limits) {
+    return previewHeight < limits.available * MOBILE_DRAWER_CLOSE
+        ? 0
+        : clampDrawer(previewHeight, limits.min, limits.max);
 }
 
 function updateMobileDrawerButton(collapsed) {
@@ -2039,7 +2033,7 @@ document.getElementById('search-clear').addEventListener('click', () => {
         mobileDrawerGesture = {
             x: touch.clientX, y: touch.clientY, lastY: touch.clientY, onBar, pullFromTop,
             startHeight, previewHeight: startHeight, active: false, rejected: false,
-            limits: mobileDrawerLimits(), appliedOverflow: 0, lastDy: 0
+            limits: mobileDrawerLimits(), appliedOverflow: 0
         };
     }
 
@@ -2076,7 +2070,6 @@ document.getElementById('search-clear').addEventListener('click', () => {
             wrapper.scrollTop += overflow - g.appliedOverflow;
             g.appliedOverflow = overflow;
         }
-        g.lastDy = dy;
         g.lastY = touch.clientY;
     }
 
@@ -2095,10 +2088,7 @@ document.getElementById('search-clear').addEventListener('click', () => {
             setSidebarCollapsed(g.startHeight <= 0);
             return;
         }
-        // A document swipe dismisses rather than leaving a newly resized list.
-        const height = !g.onBar && g.lastDy < -threshold
-            ? 0
-            : mobileDrawerRelease(g.startHeight, g.previewHeight, g.limits);
+        const height = mobileDrawerRelease(g.previewHeight, g.limits);
         if (height > 0) {
             localStorage.setItem('mobileDrawerFraction', String(clampDrawer(height / g.limits.available, MOBILE_DRAWER_MIN, MOBILE_DRAWER_MAX)));
         }
