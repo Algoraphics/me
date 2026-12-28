@@ -1821,6 +1821,7 @@ document.addEventListener('click', (e) => {
 
 // The mobile drawer has its own height/state, independent of the desktop sidebar.
 const MOBILE_DRAWER_MIN = 0.25;
+const MOBILE_DRAWER_CLOSE = 0.20;
 const MOBILE_DRAWER_MAX = 0.50;
 const MOBILE_DRAWER_DEFAULT = 0.40;
 let mobileDrawerGesture = null;
@@ -1853,7 +1854,7 @@ function mobileDrawerRelease(startHeight, previewHeight, limits) {
         const threshold = Math.min(72, limits.min * 0.30);
         if (previewHeight < threshold) return 0;
         if (previewHeight < limits.min) return savedMobileDrawerFraction() * limits.available;
-    } else if (previewHeight < limits.min - 12) {
+    } else if (previewHeight < limits.available * MOBILE_DRAWER_CLOSE) {
         return 0;
     }
     return clampDrawer(previewHeight, limits.min, limits.max);
