@@ -3,6 +3,7 @@ const REPO_NAME = 'Vivarium';
 const CONTENT_PATH = 'content';
 const DEFAULT_PAGE_ID = 'memory';
 const IMAGES_PATH = 'images';
+const REDIRECTS_PATH = 'wiki-redirects.json';
 const TOKEN_EXPIRY_DAYS = 3;
 const DRAFT_STORAGE_KEY = 'pageDrafts_v2';
 const DRAFT_EXPIRY_MS = 10 * 24 * 60 * 60 * 1000;
@@ -208,7 +209,19 @@ async function loadWikiFromGitHub() {
         }
     });
     
-    return { pages, pagesById, tree: tree_root, currentCommitSha: latestCommit.sha };
+    let redirects = {};
+    const redirectsFile = tree.tree.find(item => item.path === REDIRECTS_PATH && item.type === 'blob');
+    if (redirectsFile) {
+        try {
+            const blob = await githubAPI(`/repos/${REPO_OWNER}/${REPO_NAME}/git/blobs/${redirectsFile.sha}`);
+            const data = JSON.parse(decodeBase64Utf8(blob.content));
+            if (data && typeof data === 'object' && !Array.isArray(data)) redirects = data;
+        } catch (error) {
+            console.warn('Failed to load wiki redirects:', error);
+        }
+    }
+
+    return { pages, pagesById, tree: tree_root, redirects, currentCommitSha: latestCommit.sha };
 }
 
 async function readRemotePage(pageId) {
@@ -395,14 +408,23 @@ function renderSidebar() {
 
 function readDrafts() {
     const drafts = JSON.parse(localStorage.getItem(DRAFT_STORAGE_KEY) || '{}');
-    let expired = false;
+    let changed = false;
     for (const [pageId, draft] of Object.entries(drafts)) {
         if (!Number.isFinite(draft?.timestamp) || Date.now() - draft.timestamp >= DRAFT_EXPIRY_MS) {
             delete drafts[pageId];
-            expired = true;
+            changed = true;
         }
     }
-    if (expired) localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(drafts));
+    for (const [pageId, draft] of Object.entries(drafts)) {
+        const targetPageId = resolveWikiPageId(pageId);
+        if (targetPageId !== pageId && wikiData && Object.hasOwn(wikiData.pagesById, targetPageId)
+                && !Object.hasOwn(drafts, targetPageId)) {
+            drafts[targetPageId] = { ...draft, pageId: targetPageId };
+            delete drafts[pageId];
+            changed = true;
+        }
+    }
+    if (changed) localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(drafts));
     return drafts;
 }
 
@@ -447,7 +469,10 @@ function setupInternalLinks() {
         if (href && (href.endsWith('.md') || (!href.startsWith('http') && !href.startsWith('#')))) {
             const pageId = href.replace(/\.md$/, '').replace(/^\.\.\//, '');
             
-            const page = wikiData.pages.find(p => p.id === pageId || p.id.endsWith('/' + pageId));
+            const resolvedId = resolveWikiPageId(pageId);
+            const page = Object.hasOwn(wikiData.pagesById, resolvedId)
+                ? wikiData.pagesById[resolvedId]
+                : wikiData.pages.find(p => p.id.endsWith('/' + pageId));
             if (page) {
                 link.onclick = (e) => {
                     e.preventDefault();
@@ -544,7 +569,18 @@ function expandAncestors(pageId) {
 }
 
 function resolveWikiPageId(pageId) {
-    return pageId === 'home' ? DEFAULT_PAGE_ID : pageId;
+    if (pageId === 'home') return DEFAULT_PAGE_ID;
+    if (typeof pageId !== 'string' || !wikiData) return pageId;
+    const original = pageId;
+    const seen = new Set();
+    const redirects = wikiData.redirects || {};
+    while (!seen.has(pageId)) {
+        if (Object.hasOwn(wikiData.pagesById, pageId)) return pageId;
+        seen.add(pageId);
+        if (!Object.hasOwn(redirects, pageId) || typeof redirects[pageId] !== 'string') break;
+        pageId = redirects[pageId];
+    }
+    return original;
 }
 
 async function loadPage(pageId, skipHistory = false) {
