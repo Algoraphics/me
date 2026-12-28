@@ -1,8 +1,8 @@
 {
   "id": "/wiki/",
-  "name": "Vivarium",
-  "short_name": "Vivarium",
-  "description": "Vivarium personal wiki",
+  "name": "Wikithan",
+  "short_name": "Wikithan",
+  "description": "Wikithan personal wiki",
   "start_url": "/wiki/",
   "scope": "/wiki/",
   "display": "standalone",
