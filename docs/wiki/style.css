@@ -665,6 +665,10 @@
         #page-status.success {
             color: #90ee90;
         }
+
+        #page-status.pending {
+            color: #e0e0e0;
+        }
         
         #content {
             min-height: 200px;

@@ -34,6 +34,7 @@ let githubToken = null;
 let wikiData = null;
 let currentPage = null;
 let editingSession = null;
+let pageStatusTimer = null;
 let navigationSequence = 0;
 let pageReady = false;
 let isMoveMode = false;
@@ -463,11 +464,11 @@ function revokeBlobUrls() {
     currentBlobUrls = [];
 }
 
-async function renderPageContent() {
+async function renderPageContent(markdownOverride) {
     const page = wikiData.pagesById[currentPage];
-    if (!page || !page.loaded) return;
+    if (!page || (!page.loaded && markdownOverride === undefined)) return;
     
-    let htmlContent = md.render(page.markdown);
+    let htmlContent = md.render(markdownOverride ?? page.markdown);
     htmlContent = htmlContent.replace(/<img src="images\//g, '<img data-src="images/');
     
     const content = document.getElementById('content');
@@ -849,7 +850,7 @@ function getTopVisibleLineFromEditor() {
 let sidebarWasCollapsedBeforeEdit = null;
 
 function closeEditMode() {
-    const editorLine = editingSession ? getTopVisibleLineFromEditor() : null;
+    const editorLine = editingSession ? (editingSession.pendingSaveView ? editingSession.pendingSaveView.line : getTopVisibleLineFromEditor()) : null;
     clearTimeout(autoSaveTimer);
     autoSaveTimer = null;
 
@@ -1199,8 +1200,60 @@ async function performAction(def) {
     def.applyPatch(result);
     localStorage.setItem('wikiDataCache_v2', JSON.stringify(wikiData));
     renderSidebar();
-    await renderPageContent();
+    const rendering = renderPageContent();
+    if (def.awaitRender === false) {
+        rendering.catch(error => console.error('Saved page could not be rendered:', error));
+    } else {
+        await rendering;
+    }
     return result;
+}
+
+// Keep the saving session alive (including navigation and write locks),
+// but immediately switch to the reading view and show a transient preview.
+function beginPendingSave(session) {
+    const editor = document.getElementById('markdown-editor');
+    session.pendingSaveView = {
+        line: getTopVisibleLineFromEditor(),
+        scrollTop: editor.scrollTop,
+        selectionStart: editor.selectionStart,
+        selectionEnd: editor.selectionEnd,
+        selectionDirection: editor.selectionDirection
+    };
+    clearTimeout(autoSaveTimer);
+    autoSaveTimer = null;
+    setEditorSaving(true);
+    document.getElementById('view-mode').style.display = 'block';
+    document.getElementById('edit-mode').style.display = 'none';
+    document.getElementById('edit-button').textContent = 'Edit';
+    if (isMobileWiki() && sidebarWasCollapsedBeforeEdit === false) setSidebarCollapsed(false);
+    showStatus('Saving...', 'pending', true);
+
+    // Render the draft without modifying the saved page, SHA, tree, or cache.
+    // The remote save can proceed independently of loading preview images.
+    renderPageContent(session.content).catch(error => console.error('Could not render save preview:', error));
+    if (session.pendingSaveView.line !== null) scrollViewToLine(session.pendingSaveView.line);
+}
+
+function reopenFailedSave(session, message) {
+    const snapshot = session.pendingSaveView;
+    document.getElementById('view-mode').style.display = 'none';
+    document.getElementById('edit-mode').style.display = 'flex';
+    document.getElementById('edit-button').textContent = 'View';
+    if (isMobileWiki()) setSidebarCollapsed(true);
+    const editor = document.getElementById('markdown-editor');
+    editor.value = session.content;
+    if (snapshot) {
+        editor.setSelectionRange(snapshot.selectionStart, snapshot.selectionEnd, snapshot.selectionDirection || 'none');
+        editor.scrollTop = snapshot.scrollTop;
+        requestAnimationFrame(() => {
+            if (editingSession === session && !session.saving) editor.scrollTop = snapshot.scrollTop;
+        });
+    }
+    delete session.pendingSaveView;
+    // Restore the last confirmed rendered page behind the editor.
+    renderPageContent().catch(error => console.error('Could not restore confirmed page:', error));
+    showStatus(message, 'error');
 }
 
 async function saveEdit() {
@@ -1209,6 +1262,15 @@ async function saveEdit() {
     const newContent = document.getElementById('markdown-editor').value;
     session.content = newContent;
     
+    // No-op saves exit immediately, including an untouched new-page editor.
+    if (newContent === session.originalContent) {
+        if (session.kind === 'existing') clearDraft(session.pageId);
+        closeEditMode();
+        showStatus('', '');
+        updateMoveButtons();
+        return;
+    }
+
     if (!newContent.trim()) {
         showStatus('Page cannot be empty', 'error');
         return;
@@ -1221,11 +1283,6 @@ async function saveEdit() {
 
     const page = wikiData.pagesById[session.pageId];
 
-    if (newContent === session.originalContent) {
-        showStatus('No changes to save', 'error');
-        return;
-    }
-
     if (session.baseSha !== page.contentSha) {
         if (!confirm('⚠️ WARNING: This page was updated remotely since you started editing.\n\nSaving will OVERWRITE the remote changes.\n\nAre you sure you want to continue?')) {
             return;
@@ -1233,15 +1290,16 @@ async function saveEdit() {
     }
 
     saveDraft();
-    setEditorSaving(true);
-    showStatus('Saving to GitHub...', 'success');
 
     const filePath = `${CONTENT_PATH}/${session.pageId}.md`;
     const editedPageId = session.pageId;
     const expectedSha = page.contentSha;
+    let committed = false;
 
     try {
+        beginPendingSave(session);
         await performAction({
+            awaitRender: false,
             run: async () => {
                 const resp = await githubAPI(`/repos/${REPO_OWNER}/${REPO_NAME}/contents/${filePath}`, {
                     method: 'PUT',
@@ -1251,6 +1309,7 @@ async function saveEdit() {
                         sha: expectedSha
                     })
                 });
+                committed = true;
                 return {
                     contentSha: resp.content?.sha || null,
                     commitSha: resp.commit?.sha || null
@@ -1272,12 +1331,16 @@ async function saveEdit() {
         closeEditMode();
         showStatus('Saved!', 'success');
     } catch (error) {
-        if (error.status === 409) {
-            showStatus('⚠️ This page changed remotely. Your draft is saved. Select this page again to reload and review it.', 'error');
+        if (committed) {
+            // GitHub confirmed the write. Do not reopen as if it failed.
+            closeEditMode();
+            showStatus('Saved, but the view could not refresh. Reload the page.', 'error');
+        } else if (error.status === 409) {
+            reopenFailedSave(session, '⚠️ This page changed remotely. Your draft is saved. Select this page again to reload and review it.');
         } else if (error.status === 404) {
-            showStatus('⚠️ This page no longer exists remotely. Refresh to see current state.', 'error');
+            reopenFailedSave(session, '⚠️ This page no longer exists remotely. Refresh to see current state.');
         } else {
-            showStatus('Failed to save: ' + error.message, 'error');
+            reopenFailedSave(session, 'Failed to save: ' + error.message);
         }
     } finally {
         setEditorSaving(false);
@@ -1302,11 +1365,12 @@ async function saveNewPage(newContent) {
     const filePath = `${CONTENT_PATH}/${newPageId}.md`;
     const title = newContent.match(/^#\s+(.+)$/m)?.[1] || uniqueName;
 
-    setEditorSaving(true);
-    showStatus('Saving to GitHub...', 'success');
+    let committed = false;
 
     try {
+        beginPendingSave(session);
         await performAction({
+            awaitRender: false,
             run: async () => {
                 const resp = await githubAPI(`/repos/${REPO_OWNER}/${REPO_NAME}/contents/${filePath}`, {
                     method: 'PUT',
@@ -1316,6 +1380,7 @@ async function saveNewPage(newContent) {
                         sha: null
                     })
                 });
+                committed = true;
                 return {
                     contentSha: resp.content?.sha || null,
                     commitSha: resp.commit?.sha || null
@@ -1353,18 +1418,21 @@ async function saveNewPage(newContent) {
         closeEditMode();
         showStatus('Saved!', 'success');
     } catch (error) {
-        if (error.status === 422) {
-            showStatus('⚠️ A page with that name was just created remotely. Refreshing tree...', 'error');
-            try { await refreshTreeFromRemote(); } catch (e) { /* surfaced below */ }
+        if (committed) {
+            closeEditMode();
+            showStatus('Saved, but the view could not refresh. Reload the page.', 'error');
+        } else if (error.status === 422) {
+            reopenFailedSave(session, '⚠️ A page with that name was just created remotely. Refreshing tree...');
+            try { await refreshTreeFromRemote(); } catch (e) { /* preserve the error and draft */ }
         } else {
-            showStatus('Failed to save: ' + error.message, 'error');
+            reopenFailedSave(session, 'Failed to save: ' + error.message);
         }
     } finally {
         setEditorSaving(false);
     }
 }
 
-function showStatus(message, type = '') {
+function showStatus(message, type = '', persistent = false) {
     const editStatus = document.getElementById('status-message');
     if (editStatus) {
         editStatus.textContent = message;
@@ -1375,12 +1443,13 @@ function showStatus(message, type = '') {
     if (pageStatus) {
         pageStatus.textContent = message;
         pageStatus.className = type;
-        if (message) {
-            setTimeout(() => {
-                if (pageStatus.textContent === message) {
-                    pageStatus.textContent = '';
-                    pageStatus.className = '';
-                }
+        clearTimeout(pageStatusTimer);
+        pageStatusTimer = null;
+        if (message && !persistent) {
+            pageStatusTimer = setTimeout(() => {
+                pageStatus.textContent = '';
+                pageStatus.className = '';
+                pageStatusTimer = null;
             }, 5000);
         }
     }
