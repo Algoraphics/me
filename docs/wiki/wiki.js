@@ -1821,7 +1821,7 @@ document.addEventListener('click', (e) => {
 
 // The mobile drawer has its own height/state, independent of the desktop sidebar.
 const MOBILE_DRAWER_MIN = 0.25;
-const MOBILE_DRAWER_CLOSE = 0.20;
+const MOBILE_DRAWER_CLOSE = 0.15;
 const MOBILE_DRAWER_MAX = 0.50;
 const MOBILE_DRAWER_DEFAULT = 0.40;
 let mobileDrawerGesture = null;
